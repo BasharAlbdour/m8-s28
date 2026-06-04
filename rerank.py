@@ -11,10 +11,13 @@ Use cross-encoder/ms-marco-MiniLM-L-6-v2 from sentence-transformers.
 from __future__ import annotations
 
 import weaviate
+import numpy as np
 
-from retrieval_helpers import hybrid_search
+from retrieval_helpers import hybrid_search , CLASS_NAME
+from sentence_transformers import CrossEncoder
 
 CROSS_ENCODER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+CE = CrossEncoder(CROSS_ENCODER_MODEL)
 
 
 def cross_encoder_rerank(query: str, candidates: list[dict], k_out: int = 5) -> list[str]:
@@ -34,7 +37,14 @@ def cross_encoder_rerank(query: str, candidates: list[dict], k_out: int = 5) -> 
     # TODO: load CrossEncoder (consider module-level for speed)
     # TODO: build pairs, score with ce.predict, argsort descending, take top k_out
     # TODO: return list of doc_id strings
-    raise NotImplementedError("cross_encoder_rerank is not yet implemented")
+    if not candidates:
+        return []
+    pairs = [(query, c["text"]) for c in candidates]
+    scores = CE.predict(pairs)
+    ranked_indices = np.argsort(scores)[::-1]
+    top_indices = ranked_indices[:k_out]
+    return [candidates[i]["doc_id"] for i in top_indices]
+    
 
 
 def rerank_search(
@@ -55,4 +65,27 @@ def rerank_search(
     # TODO: stage 1: hybrid_search to get k_in candidate doc_ids
     # TODO: resolve each doc_id back to {"doc_id": ..., "text": ...} via Weaviate query
     # TODO: stage 3: cross_encoder_rerank(query, candidates, k_out)
-    raise NotImplementedError("rerank_search is not yet implemented")
+    candidate_ids=hybrid_search(client, query, k_in, embedder, alpha=0.5)
+    if not candidate_ids:
+        return []
+    candidates = []
+    for doc_id in candidate_ids:
+        res = (
+            client.query
+            .get(CLASS_NAME, ["doc_id", "text"])
+            .with_where({
+                "path": ["doc_id"],
+                "operator": "Equal",
+                "valueText": doc_id,
+            })
+            .with_limit(1)
+            .do()
+        )
+        items = res.get("data", {}).get("Get", {}).get(CLASS_NAME, []) or []
+        if items:
+            candidates.append({
+                "doc_id": items[0]["doc_id"],
+                "text": items[0]["text"],
+            })
+
+    return cross_encoder_rerank(query, candidates, k_out)
